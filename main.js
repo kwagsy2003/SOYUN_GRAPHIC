@@ -15,7 +15,7 @@ const IS_MOBILE = typeof window !== 'undefined' && !!window.MOBILE_MODE;
 // (IS_MOBILE=false, 배율 1)은 지금과 완전히 동일하게 나온다.
 const MOBILE_GRID_THICKNESS_SCALE = IS_MOBILE ? 0.6 : 1;
 const MOBILE_GRID_BRIGHTNESS_SCALE = IS_MOBILE ? 0.8 : 1;
-const MOBILE_SCANLINE_SCALE = IS_MOBILE ? 0.55 : 1;
+const MOBILE_SCANLINE_SCALE = IS_MOBILE ? 0.5 : 1; // "스캔라인이 1/2정도 두께로"
 
 function showError(msg){
   const el = document.getElementById('err');
@@ -135,6 +135,10 @@ startFontFace.load().then(loaded => {
   startFontLoaded = true;
   if (typeof rebuildStartTexture === 'function') rebuildStartTexture();
 }).catch(() => { /* 로드 실패해도 브라우저 기본 폰트로 메뉴는 계속 보인다 */ });
+
+// 실제 모드 화면의 격자 HUD 수치·BACK 버튼도 결국 VT323(위 START_FONT_FAMILY와
+// 같은 폰트 파일)을 쓰기로 해서, 별도 폰트(이전엔 Space Grotesk)를 더 로드하지
+// 않고 rebuildHudTexture에서도 START_FONT_FAMILY를 그대로 재사용한다.
 
 // ============================================================
 // 기하 파라미터. 초록 원은 이전과 동일(건드리지 않음).
@@ -986,13 +990,25 @@ let branchStartTime = 0;   // 가속(초기 느린 성장) 계산 기준 시각
 let branchClickMarkers = []; // {x,y,bornAt} — 클릭 위치에 잠깐 나타났다 사라지는 표시
 const clickMarkerVisible = true; // 항상 켜둔다(이전엔 H 키로 토글했던 자리)
 
+// "모바일은 세로로 보니까 가지가 세로화면 가장 밑부분부터 자라게" — 데스크톱/
+// 웹(또는 모바일이라도 가로)에서는 기존 그대로(rootY=h*0.97, seedHeightRatio
+// 그대로)라 전혀 안 바뀐다. 세로로 긴 모바일 화면에 그 비율을 그대로 쓰면
+// 초기 성장 영역(뿌리 위 좁은 부채꼴)이 화면 아래쪽에만 몰려서 위쪽 대부분이
+// 비어 보였다("중간부터 자라는 것처럼" 보인 원인) — 세로일 때만 뿌리를 진짜
+// 맨 아래로 더 붙이고, 초기 성장 반경도 화면 위쪽까지 닿도록 훨씬 크게 잡는다.
+const BRANCH_MOBILE_PORTRAIT_SEED_HEIGHT_RATIO = 0.85;
+function branchRootPos(){
+  const { w, h } = branchScreenSize();
+  const isMobilePortrait = IS_MOBILE && h > w;
+  return { x: w*0.5, y: isMobilePortrait ? h*0.995 : h*0.97, isMobilePortrait, w, h };
+}
+
 // 초기 영양분 점은 화면 전체가 아니라 뿌리(가운데 아래)에서 위로 좁은
 // 부채꼴 영역에만 뿌린다. 그 바깥은 사용자가 클릭으로 유도해야 자란다.
 function seedInitialBranchAttractors(){
   branchAttractors = [];
-  const { w, h } = branchScreenSize();
-  const rootX = w*0.5, rootY = h*0.97;
-  const maxDist = h * branchParams.seedHeightRatio;
+  const { x: rootX, y: rootY, isMobilePortrait, w, h } = branchRootPos();
+  const maxDist = h * (isMobilePortrait ? BRANCH_MOBILE_PORTRAIT_SEED_HEIGHT_RATIO : branchParams.seedHeightRatio);
   const halfAngle = (branchParams.seedAngleWidth * Math.PI/180) / 2;
   const n = Math.round(branchParams.initialAttractors);
   const cell = Math.max(1, maxDist / Math.max(0.5, branchParams.clumpiness) / 6);
@@ -1014,12 +1030,12 @@ function seedInitialBranchAttractors(){
 }
 
 function resetBranch(){
-  const { w, h } = branchScreenSize();
+  const { x: rootX, y: rootY } = branchRootPos();
   branchStartTime = performance.now();
   branchBudget = Math.max(2, Math.round(branchParams.growthBudgetStart));
   seedInitialBranchAttractors();
   branchRoot = {
-    x: w*0.5, y: h*0.97,
+    x: rootX, y: rootY,
     parent: null, children: [],
     dist: 0,
     dir: { x:0, y:-1 },
@@ -1934,6 +1950,7 @@ uniform float u_tickLen;
 uniform float u_axisTickLen;
 uniform float u_axisBrightness;
 uniform float u_outerBrightness;
+uniform float u_hideEdgeCol; // 시작 화면에서만 켜서(실제 4개 모드는 항상 0) 맨 왼쪽 가장자리 세로 점선 하나만 숨긴다
 uniform float u_curveStrength;
 uniform float u_falloff;
 uniform float u_glowWidth;
@@ -2092,7 +2109,13 @@ void main(){
   float hTick = lineMask(hFineDist, hTickHalf) * step(hLineDist, hTickLen);
 
   float axisRaw = max(isAxisCol * max(vAxisLine, vTick), isAxisRow * max(hAxisLine, hTick));
-  float outerRaw = max((1.0-isAxisCol) * max(vLinePresence, vTick), (1.0-isAxisRow) * max(hLinePresence, hTick));
+
+  // 화면 맨 왼쪽 가장자리에 걸리는 세로줄(격자가 화면 폭을 정확히 등분해서
+  // 생기는 우연의 일치 — 축 열(index 0)과는 다른 열) 하나만 골라서 숨긴다.
+  float leftEdgeColIdx = floor(-center.x / majorW + 0.5);
+  float isLeftEdgeCol = step(abs(vLineIdx - leftEdgeColIdx), 0.5);
+  float vOuterMask = 1.0 - u_hideEdgeCol * isLeftEdgeCol;
+  float outerRaw = max((1.0-isAxisCol) * max(vLinePresence, vTick) * vOuterMask, (1.0-isAxisRow) * max(hLinePresence, hTick));
 
   if (dupOffset > 0.0){
     float dupLineDist = abs(relX - dupOffset - vLineIdx * majorW);
@@ -2268,8 +2291,8 @@ void main(){
   for (int i = 0; i < MAX_TEXT_OBJECTS; i++){
     if (float(i) >= u_textObjCount) break;
     vec4 b = u_textObjBounds[i]; // left, right, top, bottom
-    if (uv.x >= b.x && uv.x <= b.y && uv.y <= b.z && uv.y >= b.w){
-      textLocalT = clamp((b.z - uv.y) / max(0.0001, b.z - b.w), 0.0, 1.0);
+    if (textUV.x >= b.x && textUV.x <= b.y && textUV.y <= b.z && textUV.y >= b.w){
+      textLocalT = clamp((b.z - textUV.y) / max(0.0001, b.z - b.w), 0.0, 1.0);
       break;
     }
   }
@@ -2834,7 +2857,7 @@ function uniformsOf(prog, names){
 const ribbonU = uniformsOf(ribbonProg, ['u_origin','u_resolution','u_imageScale','u_imageOffset','u_lineWidth','u_time','u_flowSpeed','u_pulseWidth','u_baseline','u_isRedLoop','u_tipMaxScale','u_tipSharpness','u_loopTipMul','u_flowDir','u_flowSpeedMul','u_screenSpace','u_cssResolution']);
 const symBlurU = uniformsOf(symBlurProg, ['u_src','u_texel','u_dir','u_radius']);
 const compU = uniformsOf(compositeProg, ['u_sharp','u_bloom','u_bloomTip','u_trailPrev','u_resolution','u_bloomAmount','u_trailDecay','u_tone0','u_tone1','u_tone2','u_tone3','u_tone4','u_tone5','u_causticsActive','u_rainbowAmount']);
-const gridCompU = uniformsOf(gridCompProg, ['u_src','u_hudTex','u_resolution','u_time','u_enabled','u_hudEnabled','u_majorCols','u_lineThickness','u_outerLineThickness','u_dashLen','u_dashGap','u_tickLen','u_axisTickLen','u_axisBrightness','u_outerBrightness','u_curveStrength','u_falloff','u_glowWidth','u_arcCount','u_edgeBars','u_glitchFreq','u_glitchIntensity','u_tone0','u_tone1','u_tone2','u_tone3','u_tone4','u_tone5']);
+const gridCompU = uniformsOf(gridCompProg, ['u_src','u_hudTex','u_resolution','u_time','u_enabled','u_hudEnabled','u_majorCols','u_lineThickness','u_outerLineThickness','u_dashLen','u_dashGap','u_tickLen','u_axisTickLen','u_axisBrightness','u_outerBrightness','u_hideEdgeCol','u_curveStrength','u_falloff','u_glowWidth','u_arcCount','u_edgeBars','u_glitchFreq','u_glitchIntensity','u_tone0','u_tone1','u_tone2','u_tone3','u_tone4','u_tone5']);
 const textCompU = uniformsOf(textCompProg, ['u_src','u_resolution','u_tone0','u_tone1','u_tone2','u_tone3','u_tone4','u_tone5',
   'u_textActive','u_textTex','u_textBrightness','u_textObjCount','u_textObjBounds',
   'u_bubbleLensActive','u_bubbleLensStrength','u_bubbleCount','u_bubbleCenters','u_bubbleRadii',
@@ -3190,7 +3213,29 @@ function loadTextParamsFromStorage(){
 
 initBubbles(); // 최초 호출 — 작은 방울 최소 크기가 SCANLINE_ROW_HEIGHT를 참조하므로 여기서 호출한다.
 
-const gui = new lil.GUI({ title: 'ArcMatrix' });
+// lil-gui는 외부 CDN(jsdelivr)에서 불러온다 — 그 스크립트가 어떤 이유로든(네트워크
+// 차단, 느린 연결 등) 로드되지 못하면 'lil'이 그냥 undefined가 되고, 바로 다음 줄
+// `new lil.GUI(...)`에서 터지는 예외가 이후 나머지 스크립트 전체(렌더 루프 포함)를
+// 막아버려서 화면이 완전히 안 뜬다 — 조절 패널은 못 쓰더라도 실제 화면/인터랙션은
+// 항상 뜨도록, GUI가 없을 때는 모든 메서드 호출이 그대로 자기 자신을 돌려주는
+// (체이닝 가능한) 빈 스텁으로 대체한다.
+function makeNoopGUIStub(){
+  const stub = new Proxy(function(){}, {
+    get(target, prop){
+      if (prop === 'then' || typeof prop === 'symbol') return undefined;
+      return (..._args) => stub;
+    },
+    apply(){ return stub; },
+  });
+  return stub;
+}
+let gui;
+try {
+  gui = new lil.GUI({ title: 'ArcMatrix' });
+} catch (e){
+  console.warn('lil-gui를 불러오지 못해 조절 패널 없이 계속 진행합니다(화면/인터랙션은 정상):', e);
+  gui = makeNoopGUIStub();
+}
 
 const loopFolder = gui.addFolder('바깥 루프 (LOOPS 수식)');
 const loopLabels = ['루프1 (가장 바깥)', '루프2', '루프3', '루프4 (가장 안쪽)'];
@@ -4468,21 +4513,25 @@ function rebuildHudTexture(t){
   if (hudCanvas.width !== w || hudCanvas.height !== h){ hudCanvas.width = w; hudCanvas.height = h; }
   hudCtx.clearRect(0, 0, w, h);
 
-  if (!params.gridHudEnabled || !textFontLoaded){ uploadHudTexture(); return; }
+  if (!params.gridHudEnabled || !startFontLoaded){ uploadHudTexture(); return; }
 
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const fontPx = Math.max(6, params.gridHudFontSize) * dpr;
+  // Back과 나머지 그리드 글씨가 서로 다른 크기라 baseFontPx에서 각자 다른
+  // 배율로 따로 뽑아낸다.
+  const baseFontPx = Math.max(6, params.gridHudFontSize) * dpr;
+  const HUD_FONT_SCALE = 2.5; // 그리드 글씨(Back 제외) — 조금만 더 키움
+  const BACK_FONT_SCALE = 2.4; // Back 버튼 — 너무 커서 줄임
+  const fontPx = baseFontPx * HUD_FONT_SCALE;
   const lh = fontPx * 1.4;
   const pad = 14 * dpr;
 
-  hudCtx.font = `${fontPx}px "${TEXT_FONT_FAMILY}"`;
+  hudCtx.font = `${fontPx}px "${START_FONT_FAMILY}"`;
   hudCtx.fillStyle = '#ffffff';
   hudCtx.textBaseline = 'top';
 
-  // ---------- 왼쪽 위 Back 버튼(메뉴로 돌아가기) — CH1 줄 바로 아래. 다른
-  // HUD 글씨보다 확실히 크게(눈에 잘 띄고 누르기도 쉽게).
-  const backFontPx = fontPx * 1.7;
-  hudCtx.font = `${backFontPx}px "${TEXT_FONT_FAMILY}"`;
+  // ---------- 왼쪽 위 Back 버튼(메뉴로 돌아가기) — CH1 줄 바로 아래. ----------
+  const backFontPx = baseFontPx * BACK_FONT_SCALE;
+  hudCtx.font = `${backFontPx}px "${START_FONT_FAMILY}"`;
   const backPadX = backFontPx * 0.5, backPadY = backFontPx * 0.25;
   const backLabel = '◀ BACK';
   const backTextW = hudCtx.measureText(backLabel).width;
@@ -4494,67 +4543,52 @@ function rebuildHudTexture(t){
   hudCtx.textAlign = 'left';
   hudCtx.fillText(backLabel, backX + backPadX, backY + backPadY);
   hudBackHitRegion = { x: backX/dpr, y: backY/dpr, w: backW/dpr, h: backH/dpr };
-  hudCtx.font = `${fontPx}px "${TEXT_FONT_FAMILY}"`; // 나머지 HUD 글씨는 원래 크기로
+  hudCtx.font = `${fontPx}px "${START_FONT_FAMILY}"`; // 나머지 HUD 글씨는 원래 크기로
 
-  // ---------- 위쪽 한 줄: CH1/전압, 시간값, VOLTS/전압값(실시간), 속도+약어 ----------
-  hudCtx.textAlign = 'left';
-  hudCtx.fillText('CH1  1V', pad, pad);
-  hudCtx.fillText(hudNowMicros(t) + 'µS', w*0.32, pad);
-
-  hudCtx.textAlign = 'left';
-  hudCtx.fillText('VOLTS', w*0.55, pad);
-  const voltVal = (0.5 + params.bloomAmount*2.0).toFixed(3);
-  hudCtx.fillText(voltVal + ' V', w*0.55, pad + lh);
-
+  // ---------- 위쪽 줄: 속도+약어(그래픽 옆) ----------
+  // CH1/전압, 시간값(µS), VOLTS/전압값은 삭제 요청(스크린샷 빨간 동그라미)으로
+  // 제거했다 — BTA/시간/FPS/PRESET만 남긴다.
   hudCtx.textAlign = 'right';
-  hudCtx.fillText('BTA', w - pad, pad);
-  hudCtx.fillText(hudFormatTime(t), w - pad, pad + lh);
-  hudCtx.fillText(String(Math.round(hudFps)).padStart(3,'0') + ' FPS', w - pad, pad + lh*2);
-  hudCtx.fillText('PRESET ' + String(presetIndex + 1).padStart(2,'0'), w - pad, pad + lh*3);
+  if (!IS_MOBILE){
+    hudCtx.fillText('BTA', w - pad, pad);
+    hudCtx.fillText(hudFormatTime(t), w - pad, pad + lh);
+    hudCtx.fillText(String(Math.round(hudFps)).padStart(3,'0') + ' FPS', w - pad, pad + lh*2);
+  }
+  hudCtx.fillText('PRESET ' + String(presetIndex + 1).padStart(2,'0'), w - pad, IS_MOBILE ? pad : pad + lh*3);
 
   // ---------- 제목 블록(모드 이름) — 그래픽 옆 빈 공간, 조금 더 큰 글씨 ----------
-  if (params.gridTitleEnabled){
+  if (params.gridTitleEnabled && !IS_MOBILE){
     const titleFontPx = fontPx * 1.7;
-    hudCtx.font = `${titleFontPx}px "${TEXT_FONT_FAMILY}"`;
+    hudCtx.font = `${titleFontPx}px "${START_FONT_FAMILY}"`;
     hudCtx.textAlign = 'left';
     const titleX = w * 0.64, titleY = h * 0.2, titleLh = titleFontPx * 1.15;
     hudCtx.fillText('CYBER', titleX, titleY);
     hudCtx.fillText('NATURE', titleX, titleY + titleLh);
     hudCtx.fillText(HUD_MODE_LABEL[mode] || String(mode).toUpperCase(), titleX, titleY + titleLh*2);
-    hudCtx.font = `${fontPx}px "${TEXT_FONT_FAMILY}"`;
+    hudCtx.font = `${fontPx}px "${START_FONT_FAMILY}"`;
   }
 
-  // ---------- 가운데 축 근처 — 마우스 좌표(실시간) ----------
-  const cx = w/2, cy = h/2;
-  const mx = hudHasMouse ? hudMouseX * dpr : cx;
-  const my = hudHasMouse ? hudMouseY * dpr : cy;
-  hudCtx.textAlign = 'left';
-  hudCtx.fillText('X ' + mx.toFixed(1).padStart(6,'0'), cx + 10*dpr, cy - lh);
-  hudCtx.fillText('Y ' + my.toFixed(1).padStart(6,'0'), cx + 10*dpr, cy);
+  if (!IS_MOBILE){
+    // ---------- 가운데 축 근처 — 마우스 좌표(실시간) ----------
+    const cx = w/2, cy = h/2;
+    const mx = hudHasMouse ? hudMouseX * dpr : cx;
+    const my = hudHasMouse ? hudMouseY * dpr : cy;
+    hudCtx.textAlign = 'left';
+    hudCtx.fillText('X ' + mx.toFixed(1).padStart(6,'0'), cx + 10*dpr, cy - lh);
+    hudCtx.fillText('Y ' + my.toFixed(1).padStart(6,'0'), cx + 10*dpr, cy);
 
-  // ---------- 아래쪽 두 줄: 모드별 값(실시간) + 계측 라벨/수치 쌍들 ----------
-  const rowB = h - pad - lh*2, rowA = h - pad - lh;
-  hudCtx.textAlign = 'left';
-  hudCtx.fillText(hudModeValueLabel(), pad, rowB);
-  hudCtx.fillText('UNITS', pad, rowA);
+    // ---------- 아래쪽 두 줄: 모드별 값(실시간) + CURS REF 계측값 ----------
+    // VOLTS/%, 1.0000V/REF, NEW REF/DNB는 삭제 요청(스크린샷 빨간 동그라미)으로 제거.
+    const rowB = h - pad - lh*2, rowA = h - pad - lh;
+    hudCtx.textAlign = 'left';
+    hudCtx.fillText(hudModeValueLabel(), pad, rowB);
+    hudCtx.fillText('UNITS', pad, rowA);
 
-  hudCtx.fillText('VOLTS', w*0.26, rowB);
-  hudCtx.fillText('%', w*0.26, rowA);
-
-  hudCtx.fillText('CURS REF=', w*0.5 - 30*dpr, rowB);
-  hudCtx.fillText('178', w*0.5 - 30*dpr, rowA);
-
-  hudCtx.textAlign = 'right';
-  hudCtx.fillText('1.0000V', w*0.76, rowB);
-  hudCtx.fillText('REF', w*0.76, rowA);
-
-  hudCtx.fillText('NEW REF', w - pad, rowB);
-  hudCtx.fillText('DNB', w - pad, rowA);
+    hudCtx.fillText('CURS REF=', w*0.5 - 30*dpr, rowB);
+    hudCtx.fillText('178', w*0.5 - 30*dpr, rowA);
+  }
 
   uploadHudTexture();
-}
-function hudNowMicros(t){
-  return String(Math.floor((t % 1) * 1000000)).padStart(6, '0');
 }
 rebuildHudTexture(0); // 초기 상태 그려두기(hudGPUTex를 미리 만들어 첫 프레임부터 바인딩 가능하게)
 // 시작 프리셋(1번)의 Grid 확정값 적용 — gridFolder 바로 아래에서 하려 했으나,
@@ -4860,9 +4894,10 @@ rebuildUITexture(); // 초기 상태 그려두기
 // 격자를 이기고 빈 자리는 격자/배경 톤이 비치는 식으로 자연현상 페이지와 완전히
 // 같은 방식으로 합성한다). 글꼴은 메뉴 전용 START_FONT_FAMILY(=
 // fonts/VT323-Regular.ttf) — 사용자가 직접 받아온 진짜 픽셀/터미널 서체.
-// 글자 레이어(MAIN_TEXT_FONT_FAMILY=chintzy)나 HUD(TEXT_FONT_FAMILY=
-// Neuropol)와는 별개로, 메뉴에만 쓴다. 네 모서리의 작은 계측 정보만 기존
-// HUD와 같은 TEXT_FONT_FAMILY(Neuropol)·크기(params.gridHudFontSize)를 그대로 쓴다.
+// 글자 레이어(MAIN_TEXT_FONT_FAMILY=chintzy, 사용자가 직접 입력하는 글씨
+// 전용)와는 별개다. 실제 모드 화면의 격자 HUD 수치·BACK 버튼도 결국 같은
+// START_FONT_FAMILY(VT323)를 쓴다(rebuildHudTexture 참고) — 사용자가 직접
+// 입력하는 글씨만 빼고 나머지 글씨는 전부 이 폰트로 통일한다는 요청.
 // 색은 고정값이 아니라 현재 컬러 프리셋(computeToneRamp)을 그대로 따라간다
 // — 배경(빈 자리)은 프리셋 bg, 글자/강조는 가장 밝은 톤(인덱스 5).
 // ============================================================
@@ -4926,6 +4961,9 @@ function rebuildStartTexture(blinkOn){
   if (startCanvas.width !== w || startCanvas.height !== h){ startCanvas.width = w; startCanvas.height = h; }
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const cssW = window.innerWidth, cssH = window.innerHeight;
+  // "모바일은 세로로 보니까" — 세로(모바일만, 데스크톱 창을 세로로 길게 늘여도
+  // 안 바뀐다)일 때만 아래에서 레이아웃을 완전히 다시 잡는다.
+  const isPortraitMobile = IS_MOBILE && cssH > cssW;
 
   const ramp = computeToneRamp(); // [bg, t1, t2, t3, t4, t5]
   const bgCss = rgb01ToCss(ramp[0]);
@@ -4946,12 +4984,11 @@ function rebuildStartTexture(blinkOn){
   startCtx.scale(dpr, dpr);
 
   const mainFont = (px) => `${px}px "${START_FONT_FAMILY}"`;
-  const hudFont = (px) => `${px}px "${TEXT_FONT_FAMILY}"`;
   const hudPx = Math.max(6, params.gridHudFontSize) * 1.3; // 메뉴 안에서만 좀 더 크게(실제 HUD 크기는 그대로)
   const hudPad = 14;
 
   // ---------- 네 모서리의 작은 계측 정보(기존 HUD와 같은 톤) ----------
-  startCtx.font = hudFont(hudPx);
+  startCtx.font = mainFont(hudPx);
   startCtx.fillStyle = dimCss;
   startCtx.textBaseline = 'top';
   startCtx.textAlign = 'left';
@@ -4959,46 +4996,68 @@ function rebuildStartTexture(blinkOn){
   startCtx.textAlign = 'right';
   startCtx.fillText('PLAY ▶', cssW - hudPad, hudPad);
 
-  // ---------- 제목(장식용 대시줄) — 오른쪽 가운데쯤, 목록과는 독립적인 위치 ----------
-  const titlePx = Math.max(18, cssH * 0.06);
-  startCtx.font = mainFont(titlePx);
-  startCtx.fillStyle = brightCss;
-  startCtx.textAlign = 'center';
-  startCtx.textBaseline = 'alphabetic';
-  startCtx.fillText('----------------', cssW * 0.74, cssH * 0.48);
-
-  // ---------- 왼쪽 가운데 큰 제목 "CYBER / NATURE" ----------
-  // 왼쪽 위 작은 HUD 글씨("CYBER NATURE")와 같은 폰트(TEXT_FONT_FAMILY=
-  // Neuropol, hudFont 헬퍼)를 쓴다 — mainFont(메뉴 항목/대시줄 전용)이 아니다.
+  // ---------- 큰 제목 "CYBER / NATURE" ----------
+  // 첫 화면의 모든 글씨(모서리 HUD, 메뉴 항목, 큰 제목, 태그라인 등)를 메뉴
+  // 항목과 같은 폰트(START_FONT_FAMILY, mainFont 헬퍼)로 통일한다.
   // 다른 메뉴 글씨처럼 이 startCtx 캔버스에 그냥 그리기만 하면, 바로 아래
   // uploadStartTexture → renderStartPage의 gridCompProg 합성 → 그 뒤의
   // scanlineProg까지 다른 메뉴 글씨와 완전히 같은 경로를 그대로 타므로
   // 그라데이션 맵(toneMap)/스캔라인을 "똑같이" 받기 위해 따로 할 일이 없다.
-  const bigTitlePx = Math.max(36, cssH * 0.13); // 옛 ARCMATRIX 로고(cssH*0.11)보다 조금 크게
-  const bigTitleX = cssW * 0.05; // 왼쪽 여백 약 5%
-  const bigTitleLineGap = bigTitlePx * 1.05;
-  const bigTitleCenterY = cssH * 0.5;
-  startCtx.font = hudFont(bigTitlePx);
-  startCtx.fillStyle = brightCss;
-  startCtx.textAlign = 'left';
-  startCtx.textBaseline = 'middle';
-  startCtx.fillText('CYBER', bigTitleX, bigTitleCenterY - bigTitleLineGap * 0.5);
-  startCtx.fillText('NATURE', bigTitleX, bigTitleCenterY + bigTitleLineGap * 0.5);
-  // "CYBER"/"NATURE" 중 더 넓은 쪽의 실제 렌더 폭(현재 폰트로 측정) — 아래
-  // 목록 위치를 여기서 그대로 가져다 쓴다. 8~12% 고정폭으로 옮겼더니 실제
-  // 렌더 폭이 그보다 넓어서 제목과 메뉴가 겹치는 걸 확인해서, 안 겹치는 걸
-  // 최우선으로 실제 측정값 기준으로 다시 잡았다(그래서 화면 비율이 달라져도
-  // 항상 안전하게 안 겹친다).
-  const bigTitleMaxWidth = Math.max(startCtx.measureText('CYBER').width, startCtx.measureText('NATURE').width);
+  // "모바일은 세로로 보니까, 세로면 제목이 가장 위 + 바로 밑에 모드 선택" —
+  // 데스크톱(그리고 모바일이라도 가로)은 기존 그대로(왼쪽 가운데 + 메뉴 오른쪽),
+  // 모바일 세로일 때만 레이아웃을 완전히 다시 잡는다. 메뉴 항목 그리기(선택
+  // 막대/화살표/구분선/안내/히트 영역)는 전부 listX/listTopY 등 몇 개 변수만
+  // 보고 그려지므로, 그 변수들만 조건에 따라 다르게 잡으면 나머지 코드는
+  // 그대로 재사용된다.
+  let bigTitlePx, bigTitleX, bigTitleLineGap, bigTitleCenterY, listX, listTopY, itemPx, rowH;
+  if (isPortraitMobile){
+    bigTitlePx = Math.max(28, cssW * 0.16); // 세로는 폭이 기준 — 화면 밖으로 안 넘치게
+    // 실제 렌더 폭이 화면 폭을 넘지 않도록 줄여 맞춘다("CYBER"/"NATURE" 중 더
+    // 넓은 쪽 기준) — 처음에 cssW*0.16으로 고정폭을 썼더니 이 폰트/글자
+    // 조합에서 화면 양쪽으로 잘려 나가는 걸 스크린샷으로 확인해서, 측정
+    // 기반으로 다시 줄여 맞추는 쪽으로 바꿨다.
+    startCtx.font = mainFont(bigTitlePx);
+    const sidePad = cssW * 0.08; // 여유를 더 둬서(6%→8%) 폰트 미세 오차로도 안 잘리게
+    while (bigTitlePx > 16 && Math.max(startCtx.measureText('CYBER').width, startCtx.measureText('NATURE').width) > cssW - sidePad*2){
+      bigTitlePx -= 1;
+      startCtx.font = mainFont(bigTitlePx);
+    }
+    bigTitleLineGap = bigTitlePx * 1.05;
+    const bigTitleTopY = hudPad + hudPx + cssH * 0.03; // 좌상단 작은 HUD 글씨 바로 아래
+    bigTitleCenterY = bigTitleTopY + bigTitleLineGap; // 아래 PRESET/메뉴 위치 계산에서 "중심"으로 재사용
+    bigTitleX = cssW * 0.5; // 세로에서는 가운데 정렬
+    startCtx.font = mainFont(bigTitlePx);
+    startCtx.fillStyle = brightCss;
+    startCtx.textAlign = 'center';
+    startCtx.textBaseline = 'top';
+    startCtx.fillText('CYBER', bigTitleX, bigTitleTopY);
+    startCtx.fillText('NATURE', bigTitleX, bigTitleTopY + bigTitleLineGap);
 
-  // ---------- 메뉴 목록(왼쪽 정렬) — 새 큰 제목과 안 겹치게 오른쪽으로 이동 ----------
-  // 요청한 "기존 대비 8~12% 이동"을 최소값으로 두되, 제목의 실제 렌더 폭이
-  // 그보다 넓으면(지금 실제로 그렇다) 제목 오른쪽 끝에서 화면 가로의 5%만큼
-  // 더 띄운 위치를 대신 쓴다 — 겹치지 않는 쪽이 항상 이긴다.
-  const listX = Math.max(cssW * 0.34, bigTitleX + bigTitleMaxWidth + cssW * 0.05);
-  const itemPx = Math.max(20, cssH * 0.072);
-  const rowH = itemPx * 1.55;
-  const listTopY = cssH * 0.26; // 글자가 커진 만큼 목록을 살짝 위로 당겨서 아래쪽 로고와 안 겹치게
+    itemPx = Math.max(18, cssW * 0.075);
+    rowH = itemPx * 1.55;
+    listX = cssW * 0.24; // 왼쪽 가장자리에서 더 떨어뜨림(기존 0.14 → 0.24)
+    listTopY = bigTitleTopY + bigTitleLineGap * 2 + cssH * 0.055; // 제목 바로 밑
+  } else {
+    bigTitlePx = Math.max(36, cssH * 0.13); // 옛 ARCMATRIX 로고(cssH*0.11)보다 조금 크게
+    bigTitleX = cssW * 0.1; // 왼쪽 여백 약 10%(제목만 살짝 오른쪽으로)
+    bigTitleLineGap = bigTitlePx * 1.05;
+    bigTitleCenterY = cssH * 0.5;
+    startCtx.font = mainFont(bigTitlePx);
+    startCtx.fillStyle = brightCss;
+    startCtx.textAlign = 'left';
+    startCtx.textBaseline = 'middle';
+    startCtx.fillText('CYBER', bigTitleX, bigTitleCenterY - bigTitleLineGap * 0.5);
+    startCtx.fillText('NATURE', bigTitleX, bigTitleCenterY + bigTitleLineGap * 0.5);
+    // 좌(제목)·우(메뉴) 2단 레이아웃 — 화면을 넓게 쓰도록 메뉴를 오른쪽
+    // 절반 쪽으로 멀리 옮긴다(기존엔 화면 중앙 부근에 몰려 있었다). "CYBER"/
+    // "NATURE" 중 더 넓은 쪽의 실제 렌더 폭(현재 폰트로 측정) 기준으로, 제목
+    // 폭이 더 넓어지는 극단적인 비율에서도 겹치지 않는 안전장치는 그대로 둔다.
+    const bigTitleMaxWidth = Math.max(startCtx.measureText('CYBER').width, startCtx.measureText('NATURE').width);
+    listX = Math.max(cssW * 0.6, bigTitleX + bigTitleMaxWidth + cssW * 0.1);
+    itemPx = Math.max(20, cssH * 0.072);
+    rowH = itemPx * 1.55;
+    listTopY = cssH * 0.26; // 글자가 커진 만큼 목록을 살짝 위로 당겨서 아래쪽 로고와 안 겹치게
+  }
   startCtx.font = mainFont(itemPx);
   startCtx.textAlign = 'left';
   startCtx.textBaseline = 'middle';
@@ -5065,7 +5124,7 @@ function rebuildStartTexture(blinkOn){
   startCtx.fillText('PRESET ' + String(presetIndex + 1).padStart(2, '0'), bigTitleX, bigTitleCenterY + bigTitleLineGap * 0.5 + bigTitlePx * 0.45);
 
   // ---------- 하단 좌측 태그라인 ----------
-  startCtx.font = hudFont(hudPx);
+  startCtx.font = mainFont(hudPx);
   startCtx.fillStyle = faintCss;
   startCtx.textAlign = 'left';
   startCtx.fillText('FOUR STATES OF FLOW.', hudPad, cssH - hudPad);
@@ -5182,6 +5241,7 @@ function renderStartPage(t, w, h){
   gl.uniform1f(gridCompU.u_time, t);
   gl.uniform1f(gridCompU.u_enabled, params.gridEnabled ? 1.0 : 0.0);
   gl.uniform1f(gridCompU.u_hudEnabled, 0.0);
+  gl.uniform1f(gridCompU.u_hideEdgeCol, 1.0); // 시작 화면에서만 맨 왼쪽 가장자리 점선 숨김
   gl.uniform1f(gridCompU.u_majorCols, params.gridMajorCols);
   // "핸드폰에서는 그리드를 좀 덜해도 될 것 같다" -- 모바일에서만 두께/밝기를
   // 줄인다(MOBILE_GRID_*_SCALE은 데스크톱에서 1이라 거기선 완전히 그대로).
@@ -5574,6 +5634,7 @@ function frame(){
   gl.uniform1f(gridCompU.u_time, t);
   gl.uniform1f(gridCompU.u_enabled, params.gridEnabled ? 1.0 : 0.0);
   gl.uniform1f(gridCompU.u_hudEnabled, params.gridHudEnabled ? 1.0 : 0.0);
+  gl.uniform1f(gridCompU.u_hideEdgeCol, 0.0); // 실제 4개 모드는 항상 그대로 둔다
   gl.uniform1f(gridCompU.u_majorCols, params.gridMajorCols);
   // "핸드폰에서는 그리드를 좀 덜해도 될 것 같다" -- 모바일에서만 두께/밝기를
   // 줄인다(MOBILE_GRID_*_SCALE은 데스크톱에서 1이라 거기선 완전히 그대로).
